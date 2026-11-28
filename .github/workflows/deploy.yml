@@ -28,8 +28,9 @@ jobs:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
-          source: target/*.jar
+          source: target/paoyao-backend-0.0.1-SNAPSHOT.jar
           target: /opt/paoyao-backend/
+          strip_components: 1
 
       - name: Deploy and restart
         uses: appleboy/ssh-action@v1.0.3
@@ -37,8 +38,8 @@ jobs:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
+          script_stop: true
           script: |
             cd /opt/paoyao-backend
-            JAR_FILE=$(ls -t *.jar | head -n 1)
-            mv "$JAR_FILE" paoyao-backend.jar
+            mv -f paoyao-backend-0.0.1-SNAPSHOT.jar paoyao-backend.jar
             sudo systemctl restart paoyao
