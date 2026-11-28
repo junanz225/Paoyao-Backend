@@ -192,22 +192,48 @@ public class GameRoom {
         passCount = 0;
     }
 
-    public synchronized void registerPass() {
-        if (lastPlayedPlayerId == null) return;
+    /** @return true if this pass ended the round */
+    public synchronized boolean registerPass() {
+        if (lastPlayedPlayerId == null) return false;
         passCount++;
-        if (passCount >= countActivePlayers() - 1) {
-            roundWinnerId = lastPlayedPlayerId;
+        if (passCount < passesNeededToEndRound()) return false;
 
-            int winnerTeam = idToPlayer.get(roundWinnerId).getTeam();
-            addTeamScore(winnerTeam, tablePoints);
-            checkScoreWinConditions(winnerTeam); // <-- this was missing
+        roundWinnerId = lastPlayedPlayerId;
 
-            tableCombination = null;
-            tablePoints = 0;
-            passCount = 0;
-            lastPlayedPlayerId = null;
-            log.info("Round complete. Winner: {}", idToPlayer.get(roundWinnerId).getName());
+        int winnerTeam = idToPlayer.get(roundWinnerId).getTeam();
+        addTeamScore(winnerTeam, tablePoints);
+        checkScoreWinConditions(winnerTeam);
+
+        // Explicitly decide who leads next round
+        currentPlayerId = nextRoundLeader(roundWinnerId);
+
+        tableCombination = null;
+        tablePoints = 0;
+        passCount = 0;
+        lastPlayedPlayerId = null;
+        log.info("Round complete. Winner: {}, next leader: {}",
+                idToPlayer.get(roundWinnerId).getName(),
+                idToPlayer.get(currentPlayerId).getName());
+        return true;
+    }
+
+    /** Everyone still in the game must pass, except the last player if they're still in. */
+    private int passesNeededToEndRound() {
+        boolean lastPlayerStillIn = !emptiedPlayers.contains(lastPlayedPlayerId);
+        return countActivePlayers() - (lastPlayerStillIn ? 1 : 0);
+    }
+
+    /** Winner leads; if the winner is out of cards, their teammate leads instead. */
+    private UUID nextRoundLeader(UUID winnerId) {
+        if (!emptiedPlayers.contains(winnerId)) return winnerId;
+
+        int team = idToPlayer.get(winnerId).getTeam();
+        for (UUID id : seatOrder) {
+            if (!id.equals(winnerId) && idToPlayer.get(id).getTeam() == team) {
+                return id; // teammate can't be out too, or DOUBLE_OUT would have ended the game
+            }
         }
+        return winnerId; // unreachable in a normal 2v2 game
     }
 
     public synchronized void addTeamScore(int team, int points) {

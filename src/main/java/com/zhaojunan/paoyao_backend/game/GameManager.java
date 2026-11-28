@@ -78,8 +78,8 @@ public class GameManager {
                 throw new GameActionException("You must play — you're leading this round");
             }
 
-            room.registerPass();
-            if (!room.isGameOver()) {
+            boolean roundEnded = room.registerPass();
+            if (!room.isGameOver() && !roundEnded) {
                 room.advanceTurn();
             }
             log.info("Player '{}' passed", player.getName());
