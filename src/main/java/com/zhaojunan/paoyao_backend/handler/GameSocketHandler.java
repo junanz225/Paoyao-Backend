@@ -1,5 +1,6 @@
 package com.zhaojunan.paoyao_backend.handler;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zhaojunan.paoyao_backend.game.GameManager;
 import com.zhaojunan.paoyao_backend.game.GameRoom;
@@ -83,8 +84,47 @@ public class GameSocketHandler extends TextWebSocketHandler {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Incoming message handlers
+    // -------------------------------------------------------------------------
+
+    private void handleJoin(WebSocketSession session, Map<String, Object> json) throws Exception {
+        JoinRequest request = mapper.convertValue(json, JoinRequest.class);
+
+        GameRoom room = gameManager.getRoom();
+        // Captured BEFORE join(): if the game already started, a successful join is a reconnect
+        boolean isReconnect = room.hasStarted();
+
+        Player player = gameManager.join(session, request.getName());
+        if (player == null) {
+            sendError(session, "Room is full or game already started");
+            return;
+        }
+
+        safeSend(player, joinedMessage(player));
+
+        if (isReconnect) {
+            // Resync only the returning player; don't touch or re-deal the others
+            safeSend(player, gameStartMessage());
+            safeSend(player, handMessage("deal_cards", player));
+            safeSend(player, gameStateMessage());
+            if (room.isGameOver()) {
+                safeSend(player, gameEndMessage());
+            }
+            return;
+        }
+
+        broadcast(playerListMessage());
+
+        if (room.isRoomFull()) {
+            room.startGame();
+            broadcast(gameStartMessage());
+            sendDealCards();
+            broadcast(gameStateMessage());
+        }
+    }
+
     private void handlePlayCard(WebSocketSession session, Map<String, Object> json) throws Exception {
-        // Convert JSON to DTO
         PlayCardRequest request = mapper.convertValue(json, PlayCardRequest.class);
 
         List<Card> playedCards = request.getPlayedCards().stream().map(Card::fromString).toList();
@@ -94,12 +134,12 @@ public class GameSocketHandler extends TextWebSocketHandler {
             return;
         }
 
-        sendHandUpdate(player);
-        broadcastGameState();
+        safeSend(player, handMessage("hand_update", player));
+        broadcast(gameStateMessage());
         broadcastGameEndIfOver();
     }
 
-    private void handlePass(WebSocketSession session) throws Exception {
+    private void handlePass(WebSocketSession session) {
         Player player = gameManager.pass(session);
 
         if (player == null) {
@@ -108,83 +148,49 @@ public class GameSocketHandler extends TextWebSocketHandler {
 
         UUID roundWinnerId = gameManager.getRoom().consumeRoundWinnerId();
         if (roundWinnerId != null) {
-            broadcastRoundEnd(roundWinnerId);
+            broadcast(roundEndMessage(roundWinnerId));
         }
 
-        broadcastGameState();
+        broadcast(gameStateMessage());
         broadcastGameEndIfOver();
     }
 
-    private void broadcastGameEndIfOver() throws Exception {
-        GameRoom room = gameManager.getRoom();
-        if (!room.isGameOver()) return;
+    // -------------------------------------------------------------------------
+    // Message builders (no sending here)
+    // -------------------------------------------------------------------------
 
-        GameEndPayload payload = GameEndPayload.builder()
-                .winningTeam(room.getWinningTeam())
-                .winReason(room.getWinReason())
-                .teamScores(room.getTeamScores())
-                .build();
-
-        WebSocketMessage<GameEndPayload> msg = WebSocketMessage.<GameEndPayload>builder()
-                .type("game_end")
-                .payload(payload)
-                .build();
-
-        broadcast(msg);
-    }
-
-    private void handleJoin(WebSocketSession session, Map<String, Object> json) throws Exception {
-        // Convert JSON to DTO
-        JoinRequest request = mapper.convertValue(json, JoinRequest.class);
-
-        Player player = gameManager.join(session, request.getName());
-
-        if (player == null) {
-            sendError(session, "Room is full or game already started");
-            return;
-        }
-
-        // Send joined response
-        PlayerDTO playerDto = playerMapper.toDTO(player);
-        WebSocketMessage<PlayerDTO> joined = WebSocketMessage.<PlayerDTO>builder()
+    private WebSocketMessage<PlayerDTO> joinedMessage(Player player) {
+        return WebSocketMessage.<PlayerDTO>builder()
                 .type("joined")
-                .payload(playerDto)
+                .payload(playerMapper.toDTO(player))
                 .build();
-
-        session.sendMessage(new TextMessage(mapper.writeValueAsString(joined)));
-        broadcastPlayerList();
-
-        if (gameManager.getRoom().isRoomFull()) {
-            gameManager.getRoom().startGame();
-            broadcastGameStart();
-            sendDealCards();
-            broadcastGameState();
-        }
     }
 
-    private void broadcastPlayerList() throws Exception {
-        List<PlayerDTO> playerDtos = gameManager.getPlayers().stream().map(playerMapper::toDTO).toList();
+    private WebSocketMessage<List<PlayerDTO>> playerListMessage() {
+        List<PlayerDTO> playerDtos = gameManager.getPlayers().stream()
+                .map(playerMapper::toDTO)
+                .toList();
 
-        WebSocketMessage<List<PlayerDTO>> playerList = WebSocketMessage.<List<PlayerDTO>>builder()
+        return WebSocketMessage.<List<PlayerDTO>>builder()
                 .type("player_list")
                 .payload(playerDtos)
                 .build();
-
-        broadcast(playerList);
     }
 
-    private void broadcastGameStart() throws Exception {
-        List<PlayerDTO> playerDtos = gameManager.getPlayers().stream().map(playerMapper::toDTO).toList();
+    private WebSocketMessage<List<PlayerDTO>> gameStartMessage() {
+        List<PlayerDTO> playerDtos = gameManager.getPlayers().stream()
+                .map(playerMapper::toDTO)
+                .toList();
 
-        WebSocketMessage<List<PlayerDTO>> playerList = WebSocketMessage.<List<PlayerDTO>>builder()
+        return WebSocketMessage.<List<PlayerDTO>>builder()
                 .type("game_start")
                 .payload(playerDtos)
                 .build();
-
-        broadcast(playerList);
     }
 
-    private void broadcastGameState() throws Exception {
+    private WebSocketMessage<GameStatePayload> gameStateMessage() {
+        GameRoom room = gameManager.getRoom();
+
         List<PlayerStateDTO> playerStates = gameManager.getPlayers().stream()
                 .map(player -> PlayerStateDTO.builder()
                         .playerId(player.getId().toString())
@@ -195,45 +201,60 @@ public class GameSocketHandler extends TextWebSocketHandler {
                 )
                 .toList();
 
-
         TableStateDTO tableState = TableStateDTO.builder()
-                .lastPlayedPlayerId(
-                        Objects.toString(
-                                gameManager.getRoom().getLastPlayedPlayerId(),
-                                null
-                        )
-                )
-                .cards(
-                        gameManager.getRoom()
-                                .getTable()
-                                .stream()
-                                .map(Card::toString)
-                                .toList()
-                )
+                .lastPlayedPlayerId(Objects.toString(room.getLastPlayedPlayerId(), null))
+                .cards(room.getTable().stream().map(Card::toString).toList())
                 .build();
 
-        GameStatePayload gameStatePayload = GameStatePayload.builder()
+        GameStatePayload payload = GameStatePayload.builder()
                 .playerStates(playerStates)
-                .currentTurnPlayerId(Objects.toString(gameManager.getRoom().getCurrentPlayerId(), null))
+                .currentTurnPlayerId(Objects.toString(room.getCurrentPlayerId(), null))
                 .tableState(tableState)
-                .tablePoints(gameManager.getRoom().getTablePoints())
+                .tablePoints(room.getTablePoints())
                 .build();
 
-        WebSocketMessage<GameStatePayload> gameState = WebSocketMessage.<GameStatePayload>builder()
+        return WebSocketMessage.<GameStatePayload>builder()
                 .type("game_state")
-                .payload(gameStatePayload)
+                .payload(payload)
                 .build();
-
-        broadcast(gameState);
     }
 
-    private void broadcastRoundEnd(UUID winnerId) throws Exception {
+    private WebSocketMessage<PlayerHandPayload> handMessage(String type, Player player) {
+        List<String> cardKeys = player.getHand().stream().map(Card::toString).toList();
+
+        PlayerHandPayload payload = PlayerHandPayload.builder()
+                .playerId(player.getId().toString())
+                .cards(cardKeys)
+                .build();
+
+        return WebSocketMessage.<PlayerHandPayload>builder()
+                .type(type)
+                .payload(payload)
+                .build();
+    }
+
+    private WebSocketMessage<GameEndPayload> gameEndMessage() {
+        GameRoom room = gameManager.getRoom();
+
+        GameEndPayload payload = GameEndPayload.builder()
+                .winningTeam(room.getWinningTeam())
+                .winReason(room.getWinReason())
+                .teamScores(room.getTeamScores())
+                .build();
+
+        return WebSocketMessage.<GameEndPayload>builder()
+                .type("game_end")
+                .payload(payload)
+                .build();
+    }
+
+    private WebSocketMessage<Map<String, Object>> roundEndMessage(UUID winnerId) {
         Player winner = gameManager.getPlayers().stream()
                 .filter(p -> p.getId().equals(winnerId))
                 .findFirst()
                 .orElse(null);
 
-        WebSocketMessage<Map<String, Object>> msg = WebSocketMessage.<Map<String, Object>>builder()
+        return WebSocketMessage.<Map<String, Object>>builder()
                 .type("round_end")
                 .payload(Map.of(
                         "winnerId", winnerId.toString(),
@@ -241,68 +262,59 @@ public class GameSocketHandler extends TextWebSocketHandler {
                         "teamScores", gameManager.getRoom().getTeamScores()
                 ))
                 .build();
-
-        broadcast(msg);
     }
 
-    private void sendDealCards() throws Exception {
+    // -------------------------------------------------------------------------
+    // Sending helpers (all safe against closed sessions)
+    // -------------------------------------------------------------------------
+
+    private void broadcastGameEndIfOver() {
+        if (!gameManager.getRoom().isGameOver()) return;
+        broadcast(gameEndMessage());
+    }
+
+    /** Sends each player their own hand as a "deal_cards" message. */
+    private void sendDealCards() {
         for (Player player : gameManager.getPlayers()) {
-
-            List<String> cardKeys = player.getHand()
-                    .stream()
-                    .map(Card::toString)
-                    .toList();
-
-            PlayerHandPayload payload = PlayerHandPayload.builder()
-                    .playerId(player.getId().toString())
-                    .cards(cardKeys)
-                    .build();
-
-            WebSocketMessage<PlayerHandPayload> msg =
-                    WebSocketMessage.<PlayerHandPayload>builder()
-                            .type("deal_cards")
-                            .payload(payload)
-                            .build();
-
-            player.getSession()
-                    .sendMessage(new TextMessage(mapper.writeValueAsString(msg)));
+            safeSend(player, handMessage("deal_cards", player));
         }
     }
 
-    private void sendHandUpdate(Player player) throws Exception {
-        List<String> cardKeys = player.getHand()
-                .stream()
-                .map(Card::toString)
-                .toList();
-
-        PlayerHandPayload payload = PlayerHandPayload.builder()
-                .playerId(player.getId().toString())
-                .cards(cardKeys)
-                .build();
-
-        WebSocketMessage<PlayerHandPayload> msg =
-                WebSocketMessage.<PlayerHandPayload>builder()
-                        .type("hand_update")
-                        .payload(payload)
-                        .build();
-
-        player.getSession()
-                .sendMessage(new TextMessage(mapper.writeValueAsString(msg)));
+    /** Sends the message to every player whose session is still open. */
+    private void broadcast(Object messageObj) {
+        String json = toJson(messageObj);
+        for (Player p : gameManager.getPlayers()) {
+            sendRaw(p, json);
+        }
     }
 
-    private void broadcast(Object messageObj) throws Exception {
-        String json = mapper.writeValueAsString(messageObj);
+    /** Sends the message to one player; never throws. */
+    private void safeSend(Player p, Object messageObj) {
+        sendRaw(p, toJson(messageObj));
+    }
 
-        for (Player p : gameManager.getPlayers()) {
-            if (p.getSession().isOpen()) {
-                p.getSession().sendMessage(new TextMessage(json));
+    private void sendRaw(Player p, String json) {
+        try {
+            WebSocketSession s = p.getSession();
+            if (s != null && s.isOpen()) {
+                s.sendMessage(new TextMessage(json));
             }
+        } catch (Exception e) {
+            log.warn("Send to '{}' failed: {}", p.getName(), e.getMessage());
+        }
+    }
+
+    private String toJson(Object obj) {
+        try {
+            return mapper.writeValueAsString(obj);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to serialize message", e);
         }
     }
 
     private void sendError(WebSocketSession session, String msg) {
         try {
-            WebSocketMessage<String> err =  WebSocketMessage.<String>builder()
+            WebSocketMessage<String> err = WebSocketMessage.<String>builder()
                     .type("error")
                     .payload(msg)
                     .build();
@@ -315,8 +327,12 @@ public class GameSocketHandler extends TextWebSocketHandler {
         log.info("Connection closed: {} status: {}", session.getId(), status);
         gameManager.leave(session);
 
+        if (!gameManager.getRoom().hasOpenSession()) {
+            gameManager.getRoom().resetGame();
+        }
+
         try {
-            broadcastPlayerList();
+            broadcast(playerListMessage());
         } catch (Exception ignored) {
         }
     }

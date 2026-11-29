@@ -310,6 +310,11 @@ public class GameRoom {
         return seatOrder.size() - emptiedPlayers.size();
     }
 
+    public synchronized boolean hasOpenSession() {
+        return idToPlayer.values().stream()
+                .anyMatch(p -> p.getSession() != null && p.getSession().isOpen());
+    }
+
     public synchronized void resetGame() {
         gameStarted = false;
         idToPlayer.clear();
