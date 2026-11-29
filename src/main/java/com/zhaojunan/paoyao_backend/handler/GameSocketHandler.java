@@ -88,7 +88,7 @@ public class GameSocketHandler extends TextWebSocketHandler {
     // Incoming message handlers
     // -------------------------------------------------------------------------
 
-    private void handleJoin(WebSocketSession session, Map<String, Object> json) throws Exception {
+    private void handleJoin(WebSocketSession session, Map<String, Object> json) {
         JoinRequest request = mapper.convertValue(json, JoinRequest.class);
 
         GameRoom room = gameManager.getRoom();
@@ -124,7 +124,7 @@ public class GameSocketHandler extends TextWebSocketHandler {
         }
     }
 
-    private void handlePlayCard(WebSocketSession session, Map<String, Object> json) throws Exception {
+    private void handlePlayCard(WebSocketSession session, Map<String, Object> json) {
         PlayCardRequest request = mapper.convertValue(json, PlayCardRequest.class);
 
         List<Card> playedCards = request.getPlayedCards().stream().map(Card::fromString).toList();
