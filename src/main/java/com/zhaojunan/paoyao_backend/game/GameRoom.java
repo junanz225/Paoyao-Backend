@@ -111,13 +111,11 @@ public class GameRoom {
         UUID id = sessionToId.remove(session);
 
         if (!gameStarted) {
-            // Pre-game disconnect — fully remove the player
             if (id != null) {
                 idToPlayer.remove(id);
+                seatOrder.remove(id);   // keep seatOrder in sync
             }
         }
-        // Mid-game disconnect — keep the player's hand/state intact,
-        // just drop the session reference so they can reconnect later
     }
 
     public synchronized Player getPlayer(WebSocketSession session) {
@@ -163,6 +161,9 @@ public class GameRoom {
 
             for (int i = 0; i < seatOrder.size(); i++) {
                 Player player = idToPlayer.get(seatOrder.get(i));
+                if (player == null) {
+                    throw new IllegalStateException("seatOrder has unknown id " + seatOrder.get(i));
+                }
                 player.setHand(deck.deal(27));
                 player.setTeam(i % 2); // seats 0,2 -> team 0; seats 1,3 -> team 1
             }
