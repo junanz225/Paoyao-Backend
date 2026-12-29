@@ -26,6 +26,8 @@ public class Player {
     private UUID id;
     private String name;
     private WebSocketSession session;
+    private String clientId;
+    private long disconnectedAt; // epoch ms, only meaningful while !isConnected()
     private List<Card> hand = new ArrayList<>();
     private int team; // 0 or 1
 
@@ -39,6 +41,10 @@ public class Player {
         }
 
         hand = mutableHand;
+    }
+
+    public boolean isConnected() {
+        return session != null && session.isOpen();
     }
 
     public int getHandSize() {

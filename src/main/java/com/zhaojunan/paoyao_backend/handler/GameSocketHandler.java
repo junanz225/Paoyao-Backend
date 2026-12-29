@@ -2,6 +2,7 @@ package com.zhaojunan.paoyao_backend.handler;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zhaojunan.paoyao_backend.exception.GameActionException;
 import com.zhaojunan.paoyao_backend.game.GameManager;
 import com.zhaojunan.paoyao_backend.game.GameRoom;
 import com.zhaojunan.paoyao_backend.mapper.PlayerMapper;
@@ -17,24 +18,53 @@ import com.zhaojunan.paoyao_backend.model.dto.response.TableStateDTO;
 import com.zhaojunan.paoyao_backend.model.entity.Player;
 import com.zhaojunan.paoyao_backend.model.entity.Card;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
+import org.springframework.web.socket.PingMessage;
+import org.springframework.web.socket.PongMessage;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
+import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Component
 @Slf4j
 public class GameSocketHandler extends TextWebSocketHandler {
 
+    private static final int MAX_NAME_LENGTH = 12;
+    private static final long FAST_DEAL_MS_PER_CARD = 10;
+    /** Tells a tab that its seat was taken over by a newer connection. */
+    private static final CloseStatus REPLACED = new CloseStatus(4000, "replaced");
+
     private final ObjectMapper mapper = new ObjectMapper();
     private final PlayerMapper playerMapper;
     private final GameManager gameManager;
+
+    /** Thread-safe wrappers by session id; all sends and room lookups go through these. */
+    private final Map<String, WebSocketSession> sessions = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastSeen = new ConcurrentHashMap<>();
+
+    /** One room, one lock: keeps state changes and the messages about them in order. */
+    private final Object lock = new Object();
+
+    private boolean fastDeal = false;
+
+    @Value("${paoyao.deal-ms-per-card}")
+    private long dealMsPerCard;
+    @Value("${paoyao.absent-timeout-ms}")
+    private long absentTimeoutMs;
+    @Value("${paoyao.absent-after-game-timeout-ms}")
+    private long absentAfterGameTimeoutMs;
+    @Value("${paoyao.all-absent-timeout-ms}")
+    private long allAbsentTimeoutMs;
 
     public GameSocketHandler(GameManager gameManager, PlayerMapper playerMapper) {
         this.gameManager = gameManager;
@@ -43,11 +73,27 @@ public class GameSocketHandler extends TextWebSocketHandler {
 
     @Override
     public void afterConnectionEstablished(WebSocketSession session) {
+        sessions.put(session.getId(), new ConcurrentWebSocketSessionDecorator(session, 5_000, 512 * 1024));
+        lastSeen.put(session.getId(), System.currentTimeMillis());
         log.info("New connection: {}", session.getId());
     }
 
     @Override
-    protected void handleTextMessage(WebSocketSession session, TextMessage message) {
+    protected void handlePongMessage(WebSocketSession session, PongMessage message) {
+        lastSeen.put(session.getId(), System.currentTimeMillis());
+    }
+
+    @Override
+    protected void handleTextMessage(WebSocketSession rawSession, TextMessage message) {
+        WebSocketSession session = sessions.get(rawSession.getId());
+        if (session == null) return;
+        lastSeen.put(session.getId(), System.currentTimeMillis());
+        synchronized (lock) {
+            handleMessage(session, message);
+        }
+    }
+
+    private void handleMessage(WebSocketSession session, TextMessage message) {
         try {
             // Parse incoming JSON
             Map<String, Object> json = mapper.readValue(message.getPayload(), Map.class);
@@ -73,6 +119,9 @@ public class GameSocketHandler extends TextWebSocketHandler {
                 case "pass":
                     handlePass(session);
                     break;
+                case "rematch":
+                    handleRematch(session, Boolean.TRUE.equals(payload.get("accept")));
+                    break;
 
                 default:
                     sendError(session, "Unknown message type: " + type);
@@ -90,37 +139,115 @@ public class GameSocketHandler extends TextWebSocketHandler {
 
     private void handleJoin(WebSocketSession session, Map<String, Object> json) {
         JoinRequest request = mapper.convertValue(json, JoinRequest.class);
-
         GameRoom room = gameManager.getRoom();
-        // Captured BEFORE join(): if the game already started, a successful join is a reconnect
-        boolean isReconnect = room.hasStarted();
 
-        Player player = gameManager.join(session, request.getName());
-        if (player == null) {
-            sendError(session, "Room is full or game already started");
+        String name = request.getName() == null ? "" : request.getName().trim();
+        if (name.isEmpty() || name.length() > MAX_NAME_LENGTH) {
+            send(session, message("join_rejected", "Please enter a name of up to " + MAX_NAME_LENGTH + " characters."));
             return;
+        }
+
+        // If the game already started, a successful join is a reconnect
+        boolean isReconnect = room.hasStarted();
+        WebSocketSession replaced = gameManager.getPlayers().stream()
+                .filter(p -> p.getName().equals(name))
+                .map(Player::getSession)
+                .filter(Objects::nonNull)
+                .findFirst().orElse(null);
+
+        Player player;
+        try {
+            player = gameManager.join(session, name, request.getClientId());
+        } catch (GameActionException e) {
+            send(session, message("join_rejected", e.getMessage()));
+            return;
+        }
+        if (replaced != null && replaced != session) {
+            close(replaced, REPLACED);
         }
 
         safeSend(player, joinedMessage(player));
 
         if (isReconnect) {
-            // Resync only the returning player; don't touch or re-deal the others
             safeSend(player, gameStartMessage());
+            broadcast(gameStateMessage()); // everyone sees them come back
             safeSend(player, handMessage("deal_cards", player));
-            safeSend(player, gameStateMessage());
             if (room.isGameOver()) {
                 safeSend(player, gameEndMessage());
+                safeSend(player, rematchStatusMessage());
             }
             return;
         }
 
+        if (gameManager.getPlayers().size() == 1) fastDeal = false;
+        fastDeal |= request.isFast();
         broadcast(playerListMessage());
 
         if (room.isRoomFull()) {
-            room.startGame();
-            broadcast(gameStartMessage());
-            sendDealCards();
-            broadcast(gameStateMessage());
+            startGame();
+        }
+    }
+
+    private void startGame() {
+        gameManager.getRoom().startGame(fastDeal ? FAST_DEAL_MS_PER_CARD : dealMsPerCard);
+        broadcast(gameStartMessage());
+        broadcast(gameStateMessage());
+        sendDealCards();
+    }
+
+    private void handleRematch(WebSocketSession session, boolean accept) {
+        GameRoom room = gameManager.getRoom();
+        Player player = room.getPlayer(session);
+        if (player == null || !room.isGameOver()) return;
+
+        if (!accept) {
+            closeRoom(player.getName() + " left, so the table is closed.");
+        } else if (room.voteRematch(player.getId())) {
+            startGame();
+        } else {
+            broadcast(rematchStatusMessage());
+        }
+    }
+
+    /** Sends everyone back to the join page and frees the room. */
+    private void closeRoom(String reason) {
+        log.info("Room closed: {}", reason);
+        broadcast(message("room_closed", reason));
+        gameManager.getRoom().resetGame();
+    }
+
+    /** Frees the room when someone who dropped out doesn't come back. */
+    @Scheduled(fixedDelay = 1_000)
+    public void releaseAbandonedRoom() {
+        synchronized (lock) {
+            GameRoom room = gameManager.getRoom();
+            if (!room.hasStarted()) return;
+
+            List<Player> absent = room.absentFor(room.isGameOver() ? absentAfterGameTimeoutMs : absentTimeoutMs);
+            if (!absent.isEmpty()) {
+                closeRoom(absent.get(0).getName() + " didn't come back, so the table is closed.");
+            } else if (room.absentFor(allAbsentTimeoutMs).size() == gameManager.getPlayers().size()) {
+                closeRoom("Everyone left.");
+            }
+        }
+    }
+
+    /** Detects dead connections (e.g. a closed laptop) and keeps proxies from timing out. */
+    @Scheduled(fixedDelay = 15_000)
+    public void heartbeat() {
+        String ping = toJson(message("ping", ""));
+        long now = System.currentTimeMillis();
+        for (WebSocketSession s : sessions.values()) {
+            if (now - lastSeen.getOrDefault(s.getId(), now) > 50_000) {
+                close(s, CloseStatus.SESSION_NOT_RELIABLE);
+                continue;
+            }
+            try {
+                s.sendMessage(new PingMessage());
+                s.sendMessage(new TextMessage(ping)); // browsers can't see protocol pings
+            } catch (Exception e) {
+                log.debug("Ping failed: {}", e.getMessage());
+            }
         }
     }
 
@@ -158,6 +285,15 @@ public class GameSocketHandler extends TextWebSocketHandler {
     // -------------------------------------------------------------------------
     // Message builders (no sending here)
     // -------------------------------------------------------------------------
+
+    private <T> WebSocketMessage<T> message(String type, T payload) {
+        return WebSocketMessage.<T>builder().type(type).payload(payload).build();
+    }
+
+    private WebSocketMessage<List<String>> rematchStatusMessage() {
+        return message("rematch_status",
+                gameManager.getRoom().getRematchVotes().stream().map(UUID::toString).toList());
+    }
 
     private WebSocketMessage<PlayerDTO> joinedMessage(Player player) {
         return WebSocketMessage.<PlayerDTO>builder()
@@ -197,6 +333,7 @@ public class GameSocketHandler extends TextWebSocketHandler {
                         .playerName(player.getName())
                         .cardCount(player.getHandSize())
                         .team(player.getTeam())
+                        .connected(player.isConnected())
                         .build()
                 )
                 .toList();
@@ -204,6 +341,8 @@ public class GameSocketHandler extends TextWebSocketHandler {
         TableStateDTO tableState = TableStateDTO.builder()
                 .lastPlayedPlayerId(Objects.toString(room.getLastPlayedPlayerId(), null))
                 .cards(room.getTable().stream().map(Card::toString).toList())
+                .bombTier(room.getTableCombination() != null && room.getTableCombination().isBomb()
+                        ? room.getTableCombination().getBombTier() : 0)
                 .build();
 
         GameStatePayload payload = GameStatePayload.builder()
@@ -211,6 +350,9 @@ public class GameSocketHandler extends TextWebSocketHandler {
                 .currentTurnPlayerId(Objects.toString(room.getCurrentPlayerId(), null))
                 .tableState(tableState)
                 .tablePoints(room.getTablePoints())
+                .teamScores(room.getTeamScores())
+                .dealMsPerCard(room.getDealMsPerCard())
+                .dealRemainingMs(room.getDealRemainingMs())
                 .build();
 
         return WebSocketMessage.<GameStatePayload>builder()
@@ -294,13 +436,28 @@ public class GameSocketHandler extends TextWebSocketHandler {
     }
 
     private void sendRaw(Player p, String json) {
+        if (p.isConnected()) {
+            sendRaw(p.getSession(), json);
+        }
+    }
+
+    private void send(WebSocketSession s, Object messageObj) {
+        sendRaw(s, toJson(messageObj));
+    }
+
+    private void sendRaw(WebSocketSession s, String json) {
         try {
-            WebSocketSession s = p.getSession();
-            if (s != null && s.isOpen()) {
-                s.sendMessage(new TextMessage(json));
-            }
+            s.sendMessage(new TextMessage(json));
         } catch (Exception e) {
-            log.warn("Send to '{}' failed: {}", p.getName(), e.getMessage());
+            log.warn("Send to session {} failed: {}", s.getId(), e.getMessage());
+        }
+    }
+
+    private void close(WebSocketSession s, CloseStatus status) {
+        try {
+            s.close(status);
+        } catch (Exception e) {
+            log.debug("Close failed: {}", e.getMessage());
         }
     }
 
@@ -313,27 +470,20 @@ public class GameSocketHandler extends TextWebSocketHandler {
     }
 
     private void sendError(WebSocketSession session, String msg) {
-        try {
-            WebSocketMessage<String> err = WebSocketMessage.<String>builder()
-                    .type("error")
-                    .payload(msg)
-                    .build();
-            session.sendMessage(new TextMessage(mapper.writeValueAsString(err)));
-        } catch (Exception ignored) {}
+        send(session, message("error", msg));
     }
 
     @Override
-    public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
-        log.info("Connection closed: {} status: {}", session.getId(), status);
-        gameManager.leave(session);
+    public void afterConnectionClosed(WebSocketSession rawSession, CloseStatus status) {
+        log.info("Connection closed: {} status: {}", rawSession.getId(), status);
+        lastSeen.remove(rawSession.getId());
+        WebSocketSession session = sessions.remove(rawSession.getId());
+        if (session == null) return;
 
-        if (!gameManager.getRoom().hasOpenSession()) {
-            gameManager.getRoom().resetGame();
-        }
-
-        try {
-            broadcast(playerListMessage());
-        } catch (Exception ignored) {
+        synchronized (lock) {
+            gameManager.leave(session);
+            // Before the game an empty seat is freed; during it, the others see who's missing
+            broadcast(gameManager.getRoom().hasStarted() ? gameStateMessage() : playerListMessage());
         }
     }
 

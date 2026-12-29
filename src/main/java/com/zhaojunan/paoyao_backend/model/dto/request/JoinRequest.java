@@ -20,5 +20,7 @@ import lombok.NoArgsConstructor;
 public class JoinRequest {
 
     private String name; // player display name
+    private String clientId; // random per-tab id, lets a refreshed/reconnected tab reclaim its seat
+    private boolean fast; // deal quickly (testing)
 
 }

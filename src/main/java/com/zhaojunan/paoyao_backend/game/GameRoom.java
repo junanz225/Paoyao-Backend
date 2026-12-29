@@ -1,5 +1,6 @@
 package com.zhaojunan.paoyao_backend.game;
 
+import com.zhaojunan.paoyao_backend.exception.GameActionException;
 import com.zhaojunan.paoyao_backend.model.entity.Card;
 import com.zhaojunan.paoyao_backend.model.entity.CardCombination;
 import com.zhaojunan.paoyao_backend.model.entity.Player;
@@ -24,6 +25,7 @@ import java.util.UUID;
 public class GameRoom {
 
     private static final int MAX_PLAYERS = 4;
+    private static final int CARDS_PER_PLAYER = 27;
 
     // Primary store — keyed by stable player ID
     private final Map<UUID, Player> idToPlayer = new LinkedHashMap<>();
@@ -69,53 +71,75 @@ public class GameRoom {
 
     private boolean gameStarted = false;
 
+    private final Set<UUID> rematchVotes = new HashSet<>();
+
+    @Getter
+    private long dealMsPerCard;
+    private long dealEndsAt; // epoch ms; nobody may act before this
+
     // -------------------------------------------------------------------------
     // Player lifecycle
     // -------------------------------------------------------------------------
 
-    public synchronized boolean addPlayer(WebSocketSession session, String name) {
-        if (gameStarted) {
-            // Game is running — only allow reconnect by matching name
-            for (Player p : idToPlayer.values()) {
-                if (p.getName().equals(name)) {
-                    // Swap in the new session, discard the old one
-                    sessionToId.remove(p.getSession());
-                    p.setSession(session);
-                    sessionToId.put(session, p.getId());
-                    return true;
-                }
+    /**
+     * Seats a new player, or gives a returning one their seat back.
+     * @throws GameActionException with a player-facing reason if they can't join
+     */
+    public synchronized Player join(WebSocketSession session, String name, String clientId) {
+        for (Player p : idToPlayer.values()) {
+            if (!p.getName().equals(name)) continue;
+
+            boolean sameTab = clientId != null && clientId.equals(p.getClientId());
+            if (p.isConnected() && !sameTab) {
+                throw new GameActionException("Someone called " + name + " is already here. Pick another name.");
             }
-            // Unknown name while game is running — reject
-            return false;
+            sessionToId.remove(p.getSession());
+            p.setSession(session);
+            p.setClientId(clientId);
+            p.setDisconnectedAt(0);
+            sessionToId.put(session, p.getId());
+            return p;
         }
 
-        // Pre-game: normal join
-        if (idToPlayer.size() >= MAX_PLAYERS) {
-            return false;
+        if (gameStarted || isRoomFull()) {
+            throw new GameActionException("The room is full. Try again when this game is over.");
         }
 
         Player player = Player.builder()
                 .id(UUID.randomUUID())
                 .name(name)
+                .clientId(clientId)
                 .session(session)
                 .build();
 
         idToPlayer.put(player.getId(), player);
         sessionToId.put(session, player.getId());
         seatOrder.add(player.getId());
-
-        return true;
+        return player;
     }
 
     public synchronized void removePlayer(WebSocketSession session) {
         UUID id = sessionToId.remove(session);
+        if (id == null) return;
 
-        if (!gameStarted) {
-            if (id != null) {
-                idToPlayer.remove(id);
-                seatOrder.remove(id);   // keep seatOrder in sync
-            }
+        if (gameStarted) {
+            // The seat is held. Drop the session: it can still report "open" while closing.
+            Player player = idToPlayer.get(id);
+            player.setSession(null);
+            player.setDisconnectedAt(System.currentTimeMillis());
+        } else {
+            idToPlayer.remove(id);
+            seatOrder.remove(id);   // keep seatOrder in sync
         }
+    }
+
+    /** Players who dropped out of a running game and have been gone for at least this long. */
+    public synchronized List<Player> absentFor(long ms) {
+        if (!gameStarted) return List.of();
+        long now = System.currentTimeMillis();
+        return idToPlayer.values().stream()
+                .filter(p -> !p.isConnected() && p.getDisconnectedAt() > 0 && now - p.getDisconnectedAt() >= ms)
+                .toList();
     }
 
     public synchronized Player getPlayer(WebSocketSession session) {
@@ -149,31 +173,48 @@ public class GameRoom {
         return tableCombination == null ? List.of() : tableCombination.getCards();
     }
 
-    public synchronized void startGame() {
-        if (isRoomFull() && !gameStarted) {
-            gameStarted = true;
-            tableCombination = null;
-            Deck deck = new Deck();
-            deck.shuffle();
+    /** Deals a new game to the four seated players. Used for the first game and for rematches. */
+    public synchronized void startGame(long dealMsPerCard) {
+        if (!isRoomFull()) return;
 
-            teamScores.put(0, 0);
-            teamScores.put(1, 0);
+        // Rematch: whoever went out first last time leads. Otherwise the first seat.
+        UUID leader = firstEmptiedPlayerId != null ? firstEmptiedPlayerId : seatOrder.get(0);
+        clearGameState();
+        gameStarted = true;
 
-            for (int i = 0; i < seatOrder.size(); i++) {
-                Player player = idToPlayer.get(seatOrder.get(i));
-                if (player == null) {
-                    throw new IllegalStateException("seatOrder has unknown id " + seatOrder.get(i));
-                }
-                player.setHand(deck.deal(27));
-                player.setTeam(i % 2); // seats 0,2 -> team 0; seats 1,3 -> team 1
-            }
+        Deck deck = new Deck();
+        deck.shuffle();
 
-            currentPlayerId = seatOrder.get(0);
-            log.info("Game started. Seat order: {}",
-                    seatOrder.stream()
-                            .map(id -> idToPlayer.get(id).getName())
-                            .toList());
+        teamScores.put(0, 0);
+        teamScores.put(1, 0);
+
+        for (int i = 0; i < seatOrder.size(); i++) {
+            Player player = idToPlayer.get(seatOrder.get(i));
+            player.setHand(deck.deal(CARDS_PER_PLAYER));
+            player.setTeam(i % 2); // seats 0,2 -> team 0; seats 1,3 -> team 1
         }
+
+        currentPlayerId = leader;
+        this.dealMsPerCard = dealMsPerCard;
+        dealEndsAt = System.currentTimeMillis() + dealMsPerCard * CARDS_PER_PLAYER * MAX_PLAYERS;
+        log.info("Game started. Seat order: {}",
+                seatOrder.stream()
+                        .map(id -> idToPlayer.get(id).getName())
+                        .toList());
+    }
+
+    public synchronized long getDealRemainingMs() {
+        return Math.max(0, dealEndsAt - System.currentTimeMillis());
+    }
+
+    /** @return true once all four players have agreed to play again */
+    public synchronized boolean voteRematch(UUID playerId) {
+        rematchVotes.add(playerId);
+        return rematchVotes.size() == MAX_PLAYERS;
+    }
+
+    public synchronized Set<UUID> getRematchVotes() {
+        return Set.copyOf(rematchVotes);
     }
 
     public synchronized void advanceTurn() {
@@ -310,24 +351,31 @@ public class GameRoom {
         return seatOrder.size() - emptiedPlayers.size();
     }
 
-    public synchronized boolean hasOpenSession() {
-        return idToPlayer.values().stream()
-                .anyMatch(p -> p.getSession() != null && p.getSession().isOpen());
-    }
-
+    /** Empties the room so a new group can join. */
     public synchronized void resetGame() {
+        clearGameState();
         gameStarted = false;
         idToPlayer.clear();
         sessionToId.clear();
-        tableCombination = null;
-        tablePoints = 0;
         seatOrder.clear();
+    }
+
+    /** Every per-game field must be cleared here, or it leaks into the next game. */
+    private void clearGameState() {
+        currentPlayerId = null;
         lastPlayedPlayerId = null;
+        passCount = 0;
+        roundWinnerId = null;
         emptiedPlayers.clear();
         firstEmptiedPlayerId = null;
         firstEmptiedTeam = null;
-        passCount = 0;
-        roundWinnerId = null;
+        gameOver = false;
+        winningTeam = null;
+        winReason = null;
+        tableCombination = null;
+        tablePoints = 0;
         teamScores.clear();
+        rematchVotes.clear();
+        dealEndsAt = 0;
     }
 }

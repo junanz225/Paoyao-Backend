@@ -11,5 +11,6 @@ public class TableStateDTO {
 
     private String lastPlayedPlayerId;
     private List<String> cards;
+    private int bombTier; // 0 = not a bomb
 
 }

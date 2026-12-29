@@ -4,3 +4,10 @@ spring:
 
 server:
   port: 9090
+
+
+paoyao:
+  deal-ms-per-card: 200
+  absent-timeout-ms: 180000 # someone left mid-game
+  absent-after-game-timeout-ms: 15000 # someone left on the "another game?" screen
+  all-absent-timeout-ms: 30000 # everyone left

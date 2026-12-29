@@ -21,11 +21,10 @@ public class GameManager {
     @Getter
     private final GameRoom room = new GameRoom();
 
-    public Player join(WebSocketSession session, String name) {
-        boolean added = room.addPlayer(session, name);
-        if (!added) return null;
+    public Player join(WebSocketSession session, String name, String clientId) {
+        Player player = room.join(session, name, clientId);
         log.info("Player '{}' joined the room", name);
-        return room.getPlayer(session);
+        return player;
     }
 
     public void leave(WebSocketSession session) {
@@ -99,6 +98,9 @@ public class GameManager {
         if (player == null) {
             log.warn("Play/pass rejected: no player found for session {}", session.getId());
             throw new GameActionException("Player not found");
+        }
+        if (room.getDealRemainingMs() > 0) {
+            throw new GameActionException("Cards are still being dealt");
         }
         if (!room.getCurrentPlayerId().equals(player.getId())) {
             log.warn("Player '{}' tried to act but it's not '{}''s turn",
