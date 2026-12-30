@@ -462,6 +462,19 @@ public final class BotBrain {
         List<String> out = new ArrayList<>();
         v = view; read(); planner = pace(); worlds = imagine(WORLDS);
         double now = planner.plan(v.hand()).cost();
+        if (expert) { // chance of winning in imagined deals, next to the judgement score
+            List<Move> all = new ArrayList<>(Move.legal(v.hand(), v.table()));
+            if (v.table() != null) all.add(null);
+            Lookahead ahead = new Lookahead();
+            int[][][] deals = imagine(3000);
+            for (Move m : all) {
+                double wins = 0;
+                for (int[][] w : deals) wins += ahead.playOut(v, w, m);
+                out.add(String.format("%6.2f %s, wins %.1f%%", m == null ? scorePass() : score(m, now), name(m), 100 * wins / deals.length));
+            }
+            out.sort((a, b) -> Double.compare(Double.parseDouble(b.substring(0, 6).trim()), Double.parseDouble(a.substring(0, 6).trim())));
+            return out;
+        }
         if (v.table() != null) out.add(String.format("%6.2f pass", scorePass()));
         for (Move m : Move.legal(v.hand(), v.table())) out.add(String.format("%6.2f %s", score(m, now), name(m)));
         out.sort((a, b) -> Double.compare(Double.parseDouble(b.substring(0, 6).trim()), Double.parseDouble(a.substring(0, 6).trim())));
