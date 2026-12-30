@@ -80,6 +80,20 @@ public class BotExamples {
             check("23 both passed on 60 against A44", l, "A44", "AA4444479J68", mid, "QQQQ", 3, 45, 30, 30, -1,
                     ev(1, null, "A44", 60), ev(3, null, "A44", 60));
         }
+        for (BotLevel l : new BotLevel[]{R, E}) {
+            check("7 KKKK on pairs worth 40, rocket behind it", l, "KKKK", "AAAKKKK4444679J", mid, "KK", 3, 40, 30, 30, -1, ev(2, "TT", null, 0));
+            check("7 KKKK on pairs worth 40, wins the game", l, "KKKK", "AAKKKK679J", mid, "KK", 3, 40, 70, 30, -1, ev(2, "TT", null, 0));
+            check("7 nothing behind it: AA is enough", l, "AA", "AAKKKK679J", mid, "KK", 3, 40, 30, 30, -1, ev(2, "TT", null, 0));
+            check("7 but not onto pairs worth nothing", l, "!KKKK", "AAKKKK679J", mid, "QQ", 3, 0, 30, 30, -1);
+            check("28 no 6666 on a 4", l, "!6666", "66665789JQ2", mid, "4", 3, 0, 30, 30, -1);
+            check("28 no 77777 on 99", l, "!77777", "777775689JJK2", mid, "99", 3, 0, 30, 30, -1);
+            check("29 follow with the smallest", l, "6", "69QA2", mid, "4", 3, 0, 30, 30, -1);
+            check("29 follow pairs with the smallest", l, "66", "6699QQ2", mid, "55", 3, 10, 30, 30, -1);
+        }
+        BotView.Event[] noJokers = {ev(1, "rrbb", null, 0)};
+        int[] few = {5, 5, 5};
+        check("27 split 3333 when only singles are left", E, "3", "333356", few, "A", 3, 10, 60, 60, -1, noJokers);
+        check("27 early on, don't throw 3333 at a single", E, "!3333", "33335679JQK", mid, "A", 3, 0, 30, 30, -1);
         System.out.println(failed + " missed");
     }
 }
