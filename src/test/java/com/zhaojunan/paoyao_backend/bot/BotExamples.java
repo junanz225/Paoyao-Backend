@@ -90,6 +90,12 @@ public class BotExamples {
             check("29 follow with the smallest", l, "6", "69QA2", mid, "4", 3, 0, 30, 30, -1);
             check("29 follow pairs with the smallest", l, "66", "6699QQ2", mid, "55", 3, 10, 30, 30, -1);
         }
+        check("7 strong teammate: add points before a bomb locks us out", E, "KKKK", "AAKKKK679J", mid, "KK", 3, 40, 30, 30, -1,
+                ev(2, "QQQQ", "KKK", 30), ev(2, "99999", "A44", 20), ev(2, "TT", null, 0));
+        for (BotLevel l : new BotLevel[]{R, E}) {
+            check("30 at 135 points, just take any 5", l, "777", "77768JQ2", mid, "KK", 3, 20, 135, 60, -1);
+            check("30 at 30 points, no need to", l, "pass|777", "77768JQ2", mid, "KK", 3, 0, 30, 60, -1);
+        }
         BotView.Event[] noJokers = {ev(1, "rrbb", null, 0)};
         int[] few = {5, 5, 5};
         check("27 split 3333 when only singles are left", E, "3", "333356", few, "A", 3, 10, 60, 60, -1, noJokers);
