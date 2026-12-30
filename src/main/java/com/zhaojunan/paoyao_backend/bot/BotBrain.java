@@ -452,7 +452,7 @@ public final class BotBrain {
         int big = 0;
         for (Move m : Move.legal(v.hand(), null)) if (m.isBomb() && m.combo.getBombTier() >= 5) big++;
         boolean trap = big >= 3 && NORMAL.plan(v.hand()).plays() <= 7;
-        return (hunt || trap) && rnd.nextDouble() < .3;
+        return (hunt || trap) && rnd.nextDouble() < .1; // rare: not proven to help
     }
 
     static int sum(int[] n) { int t = 0; for (int x : n) t += x; return t; }
