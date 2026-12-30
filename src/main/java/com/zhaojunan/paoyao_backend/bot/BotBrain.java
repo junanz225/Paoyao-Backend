@@ -82,7 +82,7 @@ public final class BotBrain {
         for (Option o : top) {
             double wins = 0;
             for (int[][] w : deals) wins += ahead.playOut(v, w, o.move);
-            double s = wins / DEALS + JUDGEMENT * Math.max(-3, Math.min(3, o.score));
+            double s = wins / DEALS + JUDGEMENT * Math.max(-3, o.score - top.get(0).score);
             if (s > bestScore) { bestScore = s; best = o; }
         }
         return best;
@@ -333,6 +333,7 @@ public final class BotBrain {
 
         // Even if beaten, a big bomb of ours or the teammate can still take the round
         double comeback = .1 + .2 * Math.min(1.5, bestBomb(rest, m)) + (in(2) ? .12 + Math.max(0, nerve[2]) * .5 : 0);
+        if (in(2) && ours(v.ourScore() + points) >= WIN) comeback = Math.max(comeback, mateRetakes(m, points) * .9); // this round wins the game (30)
         int grows = expert && m.isBomb() ? (int) Math.min(12, points * .35) : 0; // a low bomb invites them to add points (3)
         s += hold * round(1, points) + (1 - hold) * round(comeback, points + grows);
 
@@ -353,9 +354,17 @@ public final class BotBrain {
         }
 
         if (v.table() == null) s += leading(m, after, points);
+        if (ours(v.ourScore() + points) >= WIN) s += 1; // the shortest way to win is on the table: go for it (30)
         if (m.isBomb()) s -= skipped(m) * .45 * Math.max(0, 1 - points / 30.0);
         if (expert) s += position(m) + letThemGo(m, points);
         return s;
+    }
+
+    /** Our teammate can still answer after us, so playing now doesn't give up their chance. */
+    private double mateRetakes(Move m, int points) {
+        double p = 0;
+        for (int[][] w : worlds) p += answers(2, w[2], m.combo, points, 0);
+        return p / worlds.length;
     }
 
     /** Value of the best bomb left that could retake the round after `m` (win cheaply and keep the rest, 6). */
