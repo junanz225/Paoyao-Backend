@@ -12,8 +12,4 @@ public interface PlayerMapper {
     @Mapping(source = "name", target = "playerName")
     PlayerDTO toDTO(Player player);
 
-    @Mapping(source = "playerId",   target = "id")
-    @Mapping(source = "playerName", target = "name")
-    Player toEntity(PlayerDTO dto);
-
 }

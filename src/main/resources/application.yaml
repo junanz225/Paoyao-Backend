@@ -8,6 +8,8 @@ server:
 
 paoyao:
   deal-ms-per-card: 200
-  absent-timeout-ms: 180000 # someone left mid-game
+  absent-timeout-ms: 180000 # someone left mid-game: a bot takes over
   absent-after-game-timeout-ms: 15000 # someone left on the "another game?" screen
   all-absent-timeout-ms: 30000 # everyone left
+  bot-min-delay-ms: 1000 # bots wait min..min+extra before each move
+  bot-extra-delay-ms: 1000

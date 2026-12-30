@@ -1,5 +1,8 @@
 package com.zhaojunan.paoyao_backend.game;
 
+import com.zhaojunan.paoyao_backend.bot.BotLevel;
+import com.zhaojunan.paoyao_backend.bot.BotView;
+import com.zhaojunan.paoyao_backend.bot.Move;
 import com.zhaojunan.paoyao_backend.exception.GameActionException;
 import com.zhaojunan.paoyao_backend.model.entity.Card;
 import com.zhaojunan.paoyao_backend.model.entity.CardCombination;
@@ -13,6 +16,7 @@ import org.springframework.web.socket.WebSocketSession;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -73,6 +77,8 @@ public class GameRoom {
 
     private final Set<UUID> rematchVotes = new HashSet<>();
 
+    private final List<BotView.Event> history = new ArrayList<>(); // seats are absolute here
+
     @Getter
     private long dealMsPerCard;
     private long dealEndsAt; // epoch ms; nobody may act before this
@@ -89,6 +95,9 @@ public class GameRoom {
         for (Player p : idToPlayer.values()) {
             if (!p.getName().equals(name)) continue;
 
+            if (p.isRealBot()) {
+                throw new GameActionException("A bot is already called " + name + ". Pick another name.");
+            }
             boolean sameTab = clientId != null && clientId.equals(p.getClientId());
             if (p.isConnected() && !sameTab) {
                 throw new GameActionException("Someone called " + name + " is already here. Pick another name.");
@@ -97,6 +106,7 @@ public class GameRoom {
             p.setSession(session);
             p.setClientId(clientId);
             p.setDisconnectedAt(0);
+            p.takeSeatBack();
             sessionToId.put(session, p.getId());
             return p;
         }
@@ -110,12 +120,89 @@ public class GameRoom {
                 .name(name)
                 .clientId(clientId)
                 .session(session)
+                .seat(freeSeat())
                 .build();
 
         idToPlayer.put(player.getId(), player);
         sessionToId.put(session, player.getId());
-        seatOrder.add(player.getId());
         return player;
+    }
+
+    private Player playerAt(int seat) {
+        return idToPlayer.values().stream().filter(p -> p.getSeat() == seat).findFirst().orElse(null);
+    }
+
+    private int freeSeat() {
+        int seat = 0;
+        while (playerAt(seat) != null) seat++;
+        return seat;
+    }
+
+    // -------------------------------------------------------------------------
+    // Bots
+    // -------------------------------------------------------------------------
+
+    private static final List<String> BOT_NAMES = List.of("Panda", "Tiger", "Crane", "Monkey", "Dragon", "Fox", "Rabbit");
+
+    /** Before the game: fills an empty seat with a bot. Ignored if the seat was just taken. */
+    public synchronized boolean addBot(int seat, BotLevel level) {
+        if (gameStarted || seat < 0 || seat >= MAX_PLAYERS || playerAt(seat) != null) return false;
+
+        Set<String> taken = new HashSet<>();
+        idToPlayer.values().forEach(p -> taken.add(p.getName()));
+        List<String> names = new ArrayList<>(BOT_NAMES);
+        names.removeAll(taken);
+        Collections.shuffle(names);
+
+        Player bot = Player.builder().id(UUID.randomUUID()).name(names.get(0)).seat(seat).build();
+        bot.letBotPlay(level, false);
+        idToPlayer.put(bot.getId(), bot);
+        return true;
+    }
+
+    public synchronized boolean removeBot(int seat) {
+        Player p = playerAt(seat);
+        if (gameStarted || p == null || !p.isRealBot()) return false;
+        idToPlayer.remove(p.getId());
+        return true;
+    }
+
+    public synchronized boolean hasHumans() {
+        return idToPlayer.values().stream().anyMatch(p -> !p.isRealBot());
+    }
+
+    /** Nobody but bots has been here for at least this long. */
+    public synchronized boolean abandonedFor(long ms) {
+        long now = System.currentTimeMillis();
+        return gameStarted && idToPlayer.values().stream().filter(p -> !p.isRealBot())
+                .allMatch(p -> !p.isConnected() && p.getDisconnectedAt() > 0 && now - p.getDisconnectedAt() >= ms);
+    }
+
+    public synchronized Player getCurrentPlayer() {
+        return currentPlayerId == null ? null : idToPlayer.get(currentPlayerId);
+    }
+
+    /** What the player in this seat may know: their own hand plus everything public. */
+    public synchronized BotView viewFor(Player me) {
+        int[] left = new int[MAX_PLAYERS];
+        for (Player p : idToPlayer.values()) left[relative(p.getId(), me)] = p.getHandSize();
+        return new BotView(
+                Move.countRanks(me.getHand()), left, tableCombination,
+                lastPlayedPlayerId == null ? -1 : relative(lastPlayedPlayerId, me),
+                tablePoints, teamScores.get(me.getTeam()), teamScores.get(1 - me.getTeam()),
+                firstEmptiedPlayerId == null ? -1 : relative(firstEmptiedPlayerId, me),
+                history.stream().map(e -> new BotView.Event((e.seat() - me.getSeat() + MAX_PLAYERS) % MAX_PLAYERS,
+                        e.play(), e.cards(), e.table(), e.points())).toList());
+    }
+
+    private int relative(UUID id, Player me) {
+        return (idToPlayer.get(id).getSeat() - me.getSeat() + MAX_PLAYERS) % MAX_PLAYERS;
+    }
+
+    /** Keeps the public record of the game. Call before the action changes the table. play = null for a pass. */
+    public synchronized void record(Player player, CardCombination play) {
+        history.add(new BotView.Event(player.getSeat(), play, play == null ? null : Move.countRanks(play.getCards()),
+                tableCombination, tablePoints));
     }
 
     public synchronized void removePlayer(WebSocketSession session) {
@@ -129,7 +216,6 @@ public class GameRoom {
             player.setDisconnectedAt(System.currentTimeMillis());
         } else {
             idToPlayer.remove(id);
-            seatOrder.remove(id);   // keep seatOrder in sync
         }
     }
 
@@ -138,7 +224,7 @@ public class GameRoom {
         if (!gameStarted) return List.of();
         long now = System.currentTimeMillis();
         return idToPlayer.values().stream()
-                .filter(p -> !p.isConnected() && p.getDisconnectedAt() > 0 && now - p.getDisconnectedAt() >= ms)
+                .filter(p -> !p.isBot() && !p.isConnected() && p.getDisconnectedAt() > 0 && now - p.getDisconnectedAt() >= ms)
                 .toList();
     }
 
@@ -177,6 +263,17 @@ public class GameRoom {
     public synchronized void startGame(long dealMsPerCard) {
         if (!isRoomFull()) return;
 
+        // Seats are settled now: keep players in seat order from here on
+        List<Player> seated = new ArrayList<>(idToPlayer.values());
+        seated.sort(Comparator.comparingInt(Player::getSeat));
+        idToPlayer.clear();
+        seatOrder.clear();
+        for (Player p : seated) {
+            idToPlayer.put(p.getId(), p);
+            seatOrder.add(p.getId());
+            if (p.isBot()) p.letBotPlay(p.getBotLevel(), p.isStandIn()); // fresh memory each game
+        }
+
         // Rematch: whoever went out first last time leads. Otherwise the first seat.
         UUID leader = firstEmptiedPlayerId != null ? firstEmptiedPlayerId : seatOrder.get(0);
         clearGameState();
@@ -210,11 +307,13 @@ public class GameRoom {
     /** @return true once all four players have agreed to play again */
     public synchronized boolean voteRematch(UUID playerId) {
         rematchVotes.add(playerId);
-        return rematchVotes.size() == MAX_PLAYERS;
+        return getRematchVotes().size() == MAX_PLAYERS;
     }
 
     public synchronized Set<UUID> getRematchVotes() {
-        return Set.copyOf(rematchVotes);
+        Set<UUID> votes = new HashSet<>(rematchVotes);
+        idToPlayer.values().stream().filter(Player::isBot).forEach(p -> votes.add(p.getId())); // bots always want more
+        return votes;
     }
 
     public synchronized void advanceTurn() {
@@ -376,6 +475,7 @@ public class GameRoom {
         tablePoints = 0;
         teamScores.clear();
         rematchVotes.clear();
+        history.clear();
         dealEndsAt = 0;
     }
 }

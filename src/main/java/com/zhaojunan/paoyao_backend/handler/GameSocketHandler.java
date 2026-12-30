@@ -2,6 +2,7 @@ package com.zhaojunan.paoyao_backend.handler;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zhaojunan.paoyao_backend.bot.BotLevel;
 import com.zhaojunan.paoyao_backend.exception.GameActionException;
 import com.zhaojunan.paoyao_backend.game.GameManager;
 import com.zhaojunan.paoyao_backend.game.GameRoom;
@@ -32,6 +33,7 @@ import org.springframework.web.socket.handler.TextWebSocketHandler;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -65,6 +67,12 @@ public class GameSocketHandler extends TextWebSocketHandler {
     private long absentAfterGameTimeoutMs;
     @Value("${paoyao.all-absent-timeout-ms}")
     private long allAbsentTimeoutMs;
+
+    @Value("${paoyao.bot-min-delay-ms}")
+    private long botMinDelayMs;
+    @Value("${paoyao.bot-extra-delay-ms}")
+    private long botExtraDelayMs;
+    private final Random random = new Random();
 
     public GameSocketHandler(GameManager gameManager, PlayerMapper playerMapper) {
         this.gameManager = gameManager;
@@ -123,6 +131,18 @@ public class GameSocketHandler extends TextWebSocketHandler {
                     handleRematch(session, Boolean.TRUE.equals(payload.get("accept")));
                     break;
 
+                case "add_bot":
+                    handleAddBot(session, payload);
+                    break;
+                case "remove_bot":
+                    if (isSeated(session) && gameManager.getRoom().removeBot(seatIn(payload))) {
+                        broadcast(playerListMessage());
+                    }
+                    break;
+                case "bot_takeover":
+                    if (isSeated(session)) letBotsStandIn(0);
+                    break;
+
                 default:
                     sendError(session, "Unknown message type: " + type);
             }
@@ -179,12 +199,72 @@ public class GameSocketHandler extends TextWebSocketHandler {
             return;
         }
 
-        if (gameManager.getPlayers().size() == 1) fastDeal = false;
+        if (gameManager.getPlayers().stream().filter(p -> !p.isRealBot()).count() == 1) fastDeal = false;
         fastDeal |= request.isFast();
         broadcast(playerListMessage());
 
         if (room.isRoomFull()) {
             startGame();
+        }
+    }
+
+    private boolean isSeated(WebSocketSession session) {
+        return gameManager.getRoom().getPlayer(session) != null;
+    }
+
+    private int seatIn(Map<String, Object> payload) {
+        return payload.get("seat") instanceof Number n ? n.intValue() : -1;
+    }
+
+    private void handleAddBot(WebSocketSession session, Map<String, Object> payload) {
+        BotLevel level = BotLevel.valueOf(String.valueOf(payload.get("level")));
+        GameRoom room = gameManager.getRoom();
+        if (!isSeated(session) || !room.addBot(seatIn(payload), level)) return;
+
+        broadcast(playerListMessage());
+        if (room.isRoomFull()) {
+            startGame();
+        }
+    }
+
+    /** Bots take the seats of everyone who has been gone for at least this long. They get them back on return. */
+    private void letBotsStandIn(long absentMs) {
+        GameRoom room = gameManager.getRoom();
+        if (room.isGameOver()) return;
+        List<Player> absent = room.absentFor(absentMs);
+        if (absent.isEmpty()) return;
+        absent.forEach(p -> p.letBotPlay(BotLevel.REGULAR, true));
+        broadcast(gameStateMessage());
+    }
+
+    private Player thinking;   // the bot about to move
+    private long movesAt;
+
+    /** Moves the bots along, one play at a time, at a human pace. */
+    @Scheduled(fixedDelay = 100)
+    public void moveBots() {
+        synchronized (lock) {
+            GameRoom room = gameManager.getRoom();
+            Player player = room.getCurrentPlayer();
+            if (player == null || !player.isBot() || room.isGameOver() || room.getDealRemainingMs() > 0) {
+                thinking = null;
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (thinking != player) {
+                thinking = player;
+                movesAt = now + (fastDeal ? 100 : botMinDelayMs + random.nextLong(botExtraDelayMs));
+            }
+            if (now < movesAt) return;
+
+            thinking = null; // the same bot may be up again right away, after winning a round
+            try {
+                gameManager.playBotTurn(player);
+            } catch (RuntimeException e) {
+                log.error("Bot '{}' failed to move, falling back", player.getName(), e);
+                gameManager.playBotFallback(player);
+            }
+            afterMove();
         }
     }
 
@@ -216,18 +296,22 @@ public class GameSocketHandler extends TextWebSocketHandler {
         gameManager.getRoom().resetGame();
     }
 
-    /** Frees the room when someone who dropped out doesn't come back. */
+    /** Bots replace players who don't come back; the room is freed once no human is left. */
     @Scheduled(fixedDelay = 1_000)
     public void releaseAbandonedRoom() {
         synchronized (lock) {
             GameRoom room = gameManager.getRoom();
             if (!room.hasStarted()) return;
 
-            List<Player> absent = room.absentFor(room.isGameOver() ? absentAfterGameTimeoutMs : absentTimeoutMs);
-            if (!absent.isEmpty()) {
-                closeRoom(absent.get(0).getName() + " didn't come back, so the table is closed.");
-            } else if (room.absentFor(allAbsentTimeoutMs).size() == gameManager.getPlayers().size()) {
+            if (room.abandonedFor(allAbsentTimeoutMs)) {
                 closeRoom("Everyone left.");
+            } else if (room.isGameOver()) {
+                List<Player> absent = room.absentFor(absentAfterGameTimeoutMs);
+                if (!absent.isEmpty()) {
+                    closeRoom(absent.get(0).getName() + " didn't come back, so the table is closed.");
+                }
+            } else {
+                letBotsStandIn(absentTimeoutMs);
             }
         }
     }
@@ -262,8 +346,7 @@ public class GameSocketHandler extends TextWebSocketHandler {
         }
 
         safeSend(player, handMessage("hand_update", player));
-        broadcast(gameStateMessage());
-        broadcastGameEndIfOver();
+        afterMove();
     }
 
     private void handlePass(WebSocketSession session) {
@@ -273,6 +356,11 @@ public class GameSocketHandler extends TextWebSocketHandler {
             return;
         }
 
+        afterMove();
+    }
+
+    /** Tells everyone what a play or pass led to. */
+    private void afterMove() {
         UUID roundWinnerId = gameManager.getRoom().consumeRoundWinnerId();
         if (roundWinnerId != null) {
             broadcast(roundEndMessage(roundWinnerId));
@@ -333,7 +421,9 @@ public class GameSocketHandler extends TextWebSocketHandler {
                         .playerName(player.getName())
                         .cardCount(player.getHandSize())
                         .team(player.getTeam())
-                        .connected(player.isConnected())
+                        .connected(player.isBot() || player.isConnected())
+                        .botLevel(player.getBotLevel())
+                        .standIn(player.isStandIn())
                         .build()
                 )
                 .toList();
@@ -413,6 +503,7 @@ public class GameSocketHandler extends TextWebSocketHandler {
     private void broadcastGameEndIfOver() {
         if (!gameManager.getRoom().isGameOver()) return;
         broadcast(gameEndMessage());
+        broadcast(rematchStatusMessage()); // bots have already agreed
     }
 
     /** Sends each player their own hand as a "deal_cards" message. */
@@ -482,6 +573,9 @@ public class GameSocketHandler extends TextWebSocketHandler {
 
         synchronized (lock) {
             gameManager.leave(session);
+            if (!gameManager.getRoom().hasStarted() && !gameManager.getRoom().hasHumans()) {
+                gameManager.getRoom().resetGame(); // don't leave bots waiting alone
+            }
             // Before the game an empty seat is freed; during it, the others see who's missing
             broadcast(gameManager.getRoom().hasStarted() ? gameStateMessage() : playerListMessage());
         }

@@ -1,5 +1,7 @@
 package com.zhaojunan.paoyao_backend.model.entity;
 
+import com.zhaojunan.paoyao_backend.bot.BotBrain;
+import com.zhaojunan.paoyao_backend.bot.BotLevel;
 import com.zhaojunan.paoyao_backend.exception.GameActionException;
 import lombok.Builder;
 import lombok.Data;
@@ -9,6 +11,7 @@ import org.springframework.web.socket.WebSocketSession;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 import java.util.UUID;
 
 /**
@@ -30,6 +33,10 @@ public class Player {
     private long disconnectedAt; // epoch ms, only meaningful while !isConnected()
     private List<Card> hand = new ArrayList<>();
     private int team; // 0 or 1
+    private int seat; // 0..3, partners sit at 0/2 and 1/3
+    private BotBrain bot; // plays for this seat; null for a human
+    private BotLevel botLevel;
+    private boolean standIn; // the bot is holding the seat for a human who left
 
     public void removeCards(List<Card> cards) {
         List<Card> mutableHand = new ArrayList<>(hand);
@@ -41,6 +48,27 @@ public class Player {
         }
 
         hand = mutableHand;
+    }
+
+    public void letBotPlay(BotLevel level, boolean standIn) {
+        this.botLevel = level;
+        this.bot = new BotBrain(level, new Random());
+        this.standIn = standIn;
+    }
+
+    public void takeSeatBack() {
+        bot = null;
+        botLevel = null;
+        standIn = false;
+    }
+
+    public boolean isBot() {
+        return bot != null;
+    }
+
+    /** A bot of its own, not one standing in for a human. */
+    public boolean isRealBot() {
+        return bot != null && !standIn;
     }
 
     public boolean isConnected() {

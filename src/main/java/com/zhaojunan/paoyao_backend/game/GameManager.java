@@ -1,5 +1,6 @@
 package com.zhaojunan.paoyao_backend.game;
 
+import com.zhaojunan.paoyao_backend.bot.Move;
 import com.zhaojunan.paoyao_backend.exception.GameActionException;
 import com.zhaojunan.paoyao_backend.model.entity.CardCombination;
 import com.zhaojunan.paoyao_backend.model.entity.Player;
@@ -13,6 +14,7 @@ import com.zhaojunan.paoyao_backend.model.entity.Card;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.function.Consumer;
 
 @Component
 @Slf4j
@@ -32,82 +34,90 @@ public class GameManager {
     }
 
     public Player playCards(WebSocketSession session, List<Card> cards) {
-        try {
-            if (room.isGameOver()) {
-                sendError(session, "Game has ended.");
-                return null;
-            }
-            Player player = validateTurn(session);
-            CardCombination play = CombinationClassifier.classify(cards);
-            if (play == null) {
-                throw new GameActionException("That's not a valid card combination");
-            }
-            if (!CombinationComparator.beats(room.getTableCombination(), play)) {
-                throw new GameActionException("Your cards don't beat the cards on the table");
-            }
-            player.removeCards(cards);
-            room.addToTable(play);
-            room.setLastPlayedPlayerId(player.getId());
-            room.registerPlay();
-            if (player.getHand().isEmpty()) {
-                room.registerHandEmptied(player.getId());
-            }
+        return act(session, player -> play(player, cards));
+    }
 
-            if (!room.isGameOver()) {
-                room.advanceTurn(); // wherever this already happens
-            }
-            log.info("Player '{}' played: {}", player.getName(),
-                    cards.stream().map(Card::toString).toList());
+    public Player pass(WebSocketSession session) {
+        return act(session, this::pass);
+    }
+
+    /** Runs a human's action; a refused one is explained to them and returns null. */
+    private Player act(WebSocketSession session, Consumer<Player> action) {
+        try {
+            Player player = room.getPlayer(session);
+            if (player == null) throw new GameActionException("Player not found");
+            action.accept(player);
             return player;
         } catch (GameActionException e) {
+            log.warn("Action rejected: {}", e.getMessage());
             sendError(session, e.getMessage());
             return null;
         }
     }
 
-    public Player pass(WebSocketSession session) {
-        try {
-            if (room.isGameOver()) {
-                sendError(session, "Game has ended.");
-                return null;
-            }
-            Player player = validateTurn(session);
+    /** Lets the bot whose turn it is act, under exactly the same rules as a human. */
+    public void playBotTurn(Player player) {
+        Move move = player.getBot().choose(room.viewFor(player));
+        if (move == null) pass(player);
+        else play(player, move.toCards(player.getHand()));
+    }
 
-            if (room.getLastPlayedPlayerId() == null) {
-                throw new GameActionException("You must play — you're leading this round");
-            }
+    /** Safety net if a bot ever breaks: pass, or lead the first card. Keeps the game going. */
+    public void playBotFallback(Player player) {
+        if (room.getLastPlayedPlayerId() != null) pass(player);
+        else play(player, List.of(player.getHand().get(0)));
+    }
 
-            boolean roundEnded = room.registerPass();
-            if (!room.isGameOver() && !roundEnded) {
-                room.advanceTurn();
-            }
-            log.info("Player '{}' passed", player.getName());
-            return player;
-        } catch (GameActionException e) {
-            sendError(session, e.getMessage());
-            return null;
+    private void play(Player player, List<Card> cards) {
+        validateTurn(player);
+        CardCombination play = CombinationClassifier.classify(cards);
+        if (play == null) {
+            throw new GameActionException("That's not a valid card combination");
         }
+        if (!CombinationComparator.beats(room.getTableCombination(), play)) {
+            throw new GameActionException("Your cards don't beat the cards on the table");
+        }
+        player.removeCards(cards);
+        room.record(player, play);
+        room.addToTable(play);
+        room.setLastPlayedPlayerId(player.getId());
+        room.registerPlay();
+        if (player.getHand().isEmpty()) {
+            room.registerHandEmptied(player.getId());
+        }
+        if (!room.isGameOver()) {
+            room.advanceTurn();
+        }
+        log.info("Player '{}' played: {}", player.getName(), cards);
+    }
+
+    private void pass(Player player) {
+        validateTurn(player);
+        if (room.getLastPlayedPlayerId() == null) {
+            throw new GameActionException("You must play — you're leading this round");
+        }
+        room.record(player, null);
+        boolean roundEnded = room.registerPass();
+        if (!room.isGameOver() && !roundEnded) {
+            room.advanceTurn();
+        }
+        log.info("Player '{}' passed", player.getName());
     }
 
     public Collection<Player> getPlayers() {
         return room.getPlayers();
     }
 
-    private Player validateTurn(WebSocketSession session) {
-        Player player = room.getPlayer(session);
-        if (player == null) {
-            log.warn("Play/pass rejected: no player found for session {}", session.getId());
-            throw new GameActionException("Player not found");
+    private void validateTurn(Player player) {
+        if (room.isGameOver()) {
+            throw new GameActionException("Game has ended.");
         }
         if (room.getDealRemainingMs() > 0) {
             throw new GameActionException("Cards are still being dealt");
         }
-        if (!room.getCurrentPlayerId().equals(player.getId())) {
-            log.warn("Player '{}' tried to act but it's not '{}''s turn",
-                    player.getName(), player.getName());
+        if (!player.getId().equals(room.getCurrentPlayerId())) {
             throw new GameActionException("Not your turn");
         }
-        return player;
     }
 
     private void sendError(WebSocketSession session, String message) {
