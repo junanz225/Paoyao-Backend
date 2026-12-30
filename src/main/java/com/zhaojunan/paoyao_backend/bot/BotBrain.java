@@ -356,7 +356,7 @@ public final class BotBrain {
         if (v.table() == null) s += leading(m, after, points);
         if (ours(v.ourScore() + points) >= WIN) s += 1; // the shortest way to win is on the table: go for it (30)
         if (m.isBomb()) s -= skipped(m) * .45 * Math.max(0, 1 - points / 30.0);
-        if (expert) s += position(m) + letThemGo(m, points);
+        if (expert) s += position(m) + letThemGo(m, points) + fillThePot(m);
         return s;
     }
 
@@ -436,6 +436,18 @@ public final class BotBrain {
         if (v.holder() != 1 && v.holder() != 3) return 0;
         double weak = Math.max(0, Math.min(1, NORMAL.plan(v.hand()).cost() / 6));
         return (v.holder() == 1 ? .12 : -.12) * weak;
+    }
+
+    /**
+     * Our teammate has shown big bombs and this round is worth fighting for: add a point bomb now, because
+     * after an opponent's bomb it may be too late to add it (7).
+     */
+    private double fillThePot(Move m) {
+        if (!m.isBomb() || m.points < 20 || v.table() == null || v.table().isBomb() || v.tablePoints() < 20 || !in(2)) return 0;
+        int shown = 0;
+        for (BotView.Event e : v.history())
+            if (e.seat() == 2 && e.play() != null && e.play().isBomb() && e.play().getBombTier() >= 4) shown++;
+        return shown >= 2 ? 1.6 : 0;
     }
 
     /** An opponent with only bombs left wants a fight; skip it unless there's something to win (19). */
